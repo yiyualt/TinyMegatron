@@ -99,6 +99,33 @@ python -m unittest sharded_training.test_zero
 
 每步输出全局平均损失、有效 token 数和各卡中最高的 PyTorch 已分配显存峰值（GiB）。首步会初始化优化器状态。显存峰值还包含激活值和通信缓冲区，无法直接按分片比例推算。
 
+## 张量并行（TP）
+
+[TensorParallelTransformer](tensor_parallel/model.py) 把默认进程组中的所有 GPU 用作一个 TP 组。每个进程用相同的种子在 CPU 上逐块初始化，只将当前进程负责的参数搬到 GPU。各卡同时处理相同的样本，单步有效 token 数为全局批量乘以序列长度，只计一次。
+
+| Transformer 中的位置 | 每卡的计算 | 基础 TP 的通信 |
+| --- | --- | --- |
+| QKV 投影、FFN 第一层 | 列并行，计算部分输出特征 | 反向时用 AllReduce 相加输入梯度 |
+| 注意力、GELU | 计算本卡的注意力头或隐藏特征 | 无 |
+| 注意力输出投影、FFN 第二层 | 行并行，计算部分输入对输出的贡献 | 前向时用 AllReduce 求和，再加一次偏置 |
+
+[并行线性层](tensor_parallel/layers.py) 按 PyTorch 的权重形状 `[输出维度, 输入维度]` 切分。Q、K、V 各自按相同的头编号切分。Embedding、LayerNorm 的参数、行并行层的偏置和 LM Head 在每张卡上完整保留。
+
+开启 `--sequence-parallel` 后，每个块的残差和 LayerNorm 只处理本卡的序列片段。[通信实现](tensor_parallel/communication.py) 在列并行前用 AllGather 收集完整序列，在行并行后用 ReduceScatter 求和并切回本地片段。反向时重新收集列并行的输入以减少激活存储，同时对块内 LayerNorm 和行并行偏置的梯度求和。注意力仍能访问完整的因果上下文。
+
+[训练入口](tensor_parallel/train.py) 默认使用 541M 模型、BF16、全局批量 8、微批量 2、序列长度 2048。注意力头数和 FFN 隐藏维度必须能被 TP 进程数整除，SP 还要求序列长度能整除。全局批量可以是奇数。当前入口使用纯 TP，支持梯度累积以及 `--recompute full` 和 `--recompute selective`。
+
+```bash
+# 基础 TP 与 TP + SP
+torchrun --standalone --nproc-per-node=2 -m tensor_parallel.train
+torchrun --standalone --nproc-per-node=2 -m tensor_parallel.train --sequence-parallel
+
+# 本地双进程正确性测试
+python -m unittest tensor_parallel.test_tp
+```
+
+用 `--layers`、`--width`、`--heads`、`--hidden` 和 `--seq-length` 调整模型。预热 `--warmup-steps` 步后统计 `--steps` 步，默认分别为 0 和 1。输出最后一步损失、计时区间总 token 数、每卡已分配显存峰值中的最大值（GB）和训练吞吐量。提供 `--peak-tflops`（单卡对应精度的稠密峰值算力）时，按 `6 × 完整模型参数量 × Tokens/s ÷ 全组峰值算力（FLOP/s）` 估算 MFU。
+
 ## 实验计划
 
 | 大特性 | 按实现顺序学习的子特性 | 重点观察 |

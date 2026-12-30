@@ -20,8 +20,9 @@ class TransformerBlock(nn.Module):
         )
 
     def forward(self, x: Tensor, *, recompute_attention: bool = False) -> Tensor:
-        batch, length, width = x.shape
         qkv = self.qkv(self.attn_norm(x))
+        # 序列并行时，QKV 投影前已收集完整序列。heads 为本进程的头数。
+        batch, length, _ = qkv.shape
         # 每个头独立计算，Q、K、V 的形状均为 [batch, heads, length, head_dim]。
         qkv = qkv.view(batch, length, 3, self.heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
@@ -37,7 +38,9 @@ class TransformerBlock(nn.Module):
             )
         else:
             context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        context = context.transpose(1, 2).reshape(batch, length, width)
+        context = context.transpose(1, 2).reshape(
+            batch, length, self.heads * self.head_dim
+        )
         x = x + self.proj(context)
         return x + self.ffn(self.ffn_norm(x))
 
@@ -68,10 +71,13 @@ class Transformer(nn.Module):
         self.token_embedding = nn.Embedding(vocab_size, width)
         self.position_embedding = nn.Embedding(max_seq_len, width)
         self.blocks = nn.ModuleList(
-            TransformerBlock(width, heads, hidden) for _ in range(layers)
+            self._make_block(width, heads, hidden) for _ in range(layers)
         )
         self.norm = nn.LayerNorm(width)
         self.lm_head = nn.Linear(width, vocab_size, bias=False)
+
+    def _make_block(self, width, heads, hidden):
+        return TransformerBlock(width, heads, hidden)
 
     def forward(self, inputs: Tensor) -> Tensor:
         length = inputs.size(1)
@@ -79,6 +85,10 @@ class Transformer(nn.Module):
             raise ValueError(f"输入长度 {length} 超过模型上限 {self.max_seq_len}")
         positions = torch.arange(length, device=inputs.device)
         x = self.token_embedding(inputs) + self.position_embedding(positions)
+        x = self._forward_blocks(x)
+        return self.lm_head(self.norm(x))
+
+    def _forward_blocks(self, x: Tensor) -> Tensor:
         mode = self.recompute if self.training and torch.is_grad_enabled() else "none"
         for block in self.blocks:
             if mode == "full":
@@ -86,4 +96,4 @@ class Transformer(nn.Module):
                 x = checkpoint(block, x, use_reentrant=False)
             else:
                 x = block(x, recompute_attention=mode == "selective")
-        return self.lm_head(self.norm(x))
+        return x
