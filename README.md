@@ -48,6 +48,33 @@ python -m unittest basic_training.test_train
 
 重计算测试在 FP32 和 BF16 下分别对比三种模式的损失、梯度和更新后的参数，并统计注意力、投影层和前馈网络的调用次数，检查重算范围。
 
+## 数据并行
+
+[TinyDDP](data_parallel/ddp.py) 在每个进程保留一份完整模型，初始化时从进程 0 广播参数。以两张卡、全局 8 条样本、每卡每次前向 2 条为例，每张卡处理 4 条不同的样本，执行两次反向传播，最后更新一次参数。
+
+1. [训练入口](data_parallel/train.py) 按样本分配数据，每个进程只将自己的样本放到对应 GPU。
+2. [train_step()](basic_training/train.py) 在前几个小批次使用 `no_sync()`，只累积本地梯度。
+3. 最后一次反向传播中，TinyDDP 按预定顺序将就绪的梯度合并成桶，异步提交 AllReduce，同时继续计算其他梯度。
+4. `finish_grad_sync()` 等待各桶通信完成，将梯度除以进程数并写回。每个进程独立更新参数，进程 0 打印全局平均损失和预测 token 总数。
+
+需要 PyTorch 2.1+。以下命令使用两张 CUDA GPU 和 NCCL，默认使用 TinyDDP，官方 DDP 仅用于对照。
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m data_parallel.train --micro-batch-size 2
+torchrun --standalone --nproc-per-node=2 -m data_parallel.train --micro-batch-size 2 --backend torch
+```
+
+| 对照方式 | TinyDDP 附加参数 |
+| --- | --- |
+| 逐参数同步 | `--bucket-mb 0 --no-overlap` |
+| 合并成一个桶 | `--bucket-mb 1024 --no-overlap`（默认模型） |
+| 分桶，反向结束后同步 | `--bucket-mb 25 --no-overlap` |
+| 分桶，反向过程中异步同步 | `--bucket-mb 25`（默认） |
+
+使用 `--global-batch-size` 设置全局样本数，`--steps` 设置更新次数，也可沿用 `--precision bf16` 和 `--recompute selective`。当前版本要求各进程的有效 token 数相同，所有可训练参数在最后一个小批次都产生稠密梯度。单个参数大于桶容量时独占一个桶。
+
+运行 `python -m unittest data_parallel.test_ddp` 可在本机启动两个 CPU 进程，用 Gloo 对照单进程整批训练和官方 DDP，验证损失、梯度、参数更新及通信时机。
+
 ## 实验计划
 
 | 大特性 | 按实现顺序学习的子特性 | 重点观察 |

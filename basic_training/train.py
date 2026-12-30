@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 
 import torch
 from torch import Tensor, nn
@@ -23,6 +24,7 @@ def train_step(
 
     tokens 的形状为 [batch, sequence + 1]。micro_batch_size 限制每次
     前向的样本数，默认整批计算，最后一个小批次可以更短。
+    使用 TinyDDP 或 PyTorch DDP 时，传入本进程的样本，返回本地损失和计数。
     模型参数保持 FP32。precision="bf16" 只在前向时启用 BF16 自动混合精度。
     """
     if precision not in ("fp32", "bf16"):
@@ -44,25 +46,34 @@ def train_step(
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
-    for batch in tokens.split(micro_batch_size):
-        # 例如 [12, 35, 8, 91] 用 [12, 35, 8] 预测 [35, 8, 91]。
-        inputs, labels = batch[:, :-1], batch[:, 1:]
-        with torch.autocast(
-            device_type=tokens.device.type,
-            dtype=torch.bfloat16,
-            enabled=precision == "bf16",
-        ):
-            logits = model(inputs)
+    batches = tokens.split(micro_batch_size)
+    no_sync = getattr(model, "no_sync", nullcontext)
+    for index, batch in enumerate(batches):
+        # DDP 的延迟同步必须同时包含前向和反向。最后一次反向同步累积梯度。
+        last = index == len(batches) - 1
+        with nullcontext() if last else no_sync():
+            # 例如 [12, 35, 8, 91] 用 [12, 35, 8] 预测 [35, 8, 91]。
+            inputs, labels = batch[:, :-1], batch[:, 1:]
+            with torch.autocast(
+                device_type=tokens.device.type,
+                dtype=torch.bfloat16,
+                enabled=precision == "bf16",
+            ):
+                logits = model(inputs)
 
-        # 交叉熵和梯度累积保留 FP32，反向传播在 autocast 外执行。
-        # 按整步的预测位置数归一化，尾批中的每个 token 也有相同权重。
-        loss_sum = F.cross_entropy(
-            logits.flatten(0, 1).float(), labels.reshape(-1), reduction="sum"
-        )
-        (loss_sum / token_count).backward()
-        total_loss.add_(loss_sum.detach())
-        del logits, loss_sum  # 在下一次前向前释放本批输出。
+            # 交叉熵和梯度累积保留 FP32，反向传播在 autocast 外执行。
+            # 按整步的预测位置数归一化，尾批中的每个 token 也有相同权重。
+            loss_sum = F.cross_entropy(
+                logits.flatten(0, 1).float(), labels.reshape(-1), reduction="sum"
+            )
+            (loss_sum / token_count).backward()
+            total_loss.add_(loss_sum.detach())
+            del logits, loss_sum  # 在下一次前向前释放本批输出。
 
+    # PyTorch DDP 在 backward 内完成同步，TinyDDP 在此等待未完成的桶。
+    finish_grad_sync = getattr(model, "finish_grad_sync", None)
+    if finish_grad_sync is not None:
+        finish_grad_sync()
     optimizer.step()
     return total_loss / token_count, token_count
 
