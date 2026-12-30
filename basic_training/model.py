@@ -3,6 +3,7 @@
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class TransformerBlock(nn.Module):
@@ -40,13 +41,17 @@ class Transformer(nn.Module):
         width: int = 512,
         heads: int = 8,
         hidden: int = 2048,
+        recompute: str = "none",
     ):
         super().__init__()
         if min(vocab_size, max_seq_len, layers, width, heads, hidden) < 1:
             raise ValueError("模型各维度必须为正数")
         if width % heads:
             raise ValueError("模型宽度必须能被注意力头数整除")
+        if recompute not in ("none", "full"):
+            raise ValueError("recompute 必须是 none 或 full")
 
+        self.recompute = recompute
         self.vocab_size = vocab_size
         self.max_seq_len = max_seq_len
         self.token_embedding = nn.Embedding(vocab_size, width)
@@ -63,6 +68,13 @@ class Transformer(nn.Module):
             raise ValueError(f"输入长度 {length} 超过模型上限 {self.max_seq_len}")
         positions = torch.arange(length, device=inputs.device)
         x = self.token_embedding(inputs) + self.position_embedding(positions)
+        recompute = (
+            self.recompute == "full" and self.training and torch.is_grad_enabled()
+        )
         for block in self.blocks:
-            x = block(x)
+            if recompute:
+                # 保存块输入，反向传播时按需重新计算块内的中间结果。
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
         return self.lm_head(self.norm(x))

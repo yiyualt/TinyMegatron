@@ -78,6 +78,12 @@ def main():
     parser.add_argument(
         "--micro-batch-size", type=int, help="每次前向的最大样本数，默认整批"
     )
+    parser.add_argument(
+        "--recompute",
+        choices=("none", "full"),
+        default="none",
+        help="默认关闭，full 对每个 Transformer 块启用激活重计算",
+    )
     args = parser.parse_args()
     if args.micro_batch_size is not None and args.micro_batch_size <= 0:
         parser.error("--micro-batch-size 必须大于零")
@@ -88,7 +94,7 @@ def main():
 
     torch.manual_seed(42)
     torch.set_float32_matmul_precision("highest")
-    model = Transformer().to(device="cuda", dtype=torch.float32)
+    model = Transformer(recompute=args.recompute).to(device="cuda", dtype=torch.float32)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 
     # 各组使用相同的初始权重和整步输入。
@@ -100,7 +106,10 @@ def main():
         micro_batch_size=args.micro_batch_size,
         precision=args.precision,
     )
-    print(f"precision={args.precision} loss={loss.item():.6f} tokens={token_count}")
+    print(
+        f"precision={args.precision} recompute={args.recompute} "
+        f"loss={loss.item():.6f} tokens={token_count}"
+    )
 
 
 if __name__ == "__main__":

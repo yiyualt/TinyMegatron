@@ -1,7 +1,9 @@
 """用小张量检查单步训练的正确性，在支持 BF16 的 GPU 上额外验证混合精度。"""
 
 import unittest
+from collections import Counter
 from copy import deepcopy
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -148,6 +150,65 @@ class TrainStepTests(unittest.TestCase):
             )
         self.assertLess(fp_next.item(), fp_loss.item())
         self.assertLess(bf_next.item(), bf_loss.item())
+
+    def test_full_recomputation(self):
+        for precision in ("fp32", "bf16"):
+            with self.subTest(precision=precision):
+                self._check_recomputation(precision)
+
+    def _check_recomputation(self, precision):
+        config = {
+            "vocab_size": 8,
+            "max_seq_len": 3,
+            "layers": 2,
+            "width": 16,
+            "heads": 2,
+            "hidden": 32,
+        }
+        reference = Transformer(**config)
+        model = Transformer(**config, recompute="full")
+        model.load_state_dict(reference.state_dict())
+
+        # 反向重算可能提前结束，用前置钩子记录每个块开始执行的次数。
+        calls = Counter()
+
+        def record_call(block, inputs):
+            calls[block] += 1
+
+        for block in model.blocks:
+            block.register_forward_pre_hook(record_call)
+
+        def update(net):
+            optimizer = torch.optim.AdamW(net.parameters(), lr=3e-4)
+            return train_step(
+                net, optimizer, self.tokens, micro_batch_size=1, precision=precision
+            )
+
+        expected_loss, expected_count = update(reference)
+        loss, count = update(model)
+        self.assertEqual(count, expected_count)
+        torch.testing.assert_close(loss, expected_loss)
+        for block in model.blocks:
+            # 两个小批次，每个小批次执行一次前向和一次反向重算。
+            self.assertEqual(calls[block], 4)
+        for param, ref in zip(model.parameters(), reference.parameters()):
+            self.assertIsNotNone(param.grad)
+            torch.testing.assert_close(param.grad, ref.grad)
+            torch.testing.assert_close(param, ref)
+
+    def test_recomputation_skipped_without_training_gradients(self):
+        self.model.recompute = "full"
+        with patch("basic_training.model.checkpoint") as checkpoint:
+            self.model.eval()
+            self.model(self.tokens[:, :-1])
+            self.model.train()
+            with torch.no_grad():
+                self.model(self.tokens[:, :-1])
+            checkpoint.assert_not_called()
+
+    def test_invalid_recompute(self):
+        with self.assertRaisesRegex(ValueError, "recompute"):
+            Transformer(recompute="invalid")
 
     def test_invalid_precision(self):
         optimizer = torch.optim.AdamW(self.model.parameters())
