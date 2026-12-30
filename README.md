@@ -85,16 +85,13 @@ torchrun --standalone --nproc-per-node=2 -m data_parallel.train --micro-batch-si
 | `zero1` | 全部 | 全部 | 1/2 |
 | `zero2` | 全部 | 1/2 | 1/2 |
 | `zero3` | 1/2 | 1/2 | 1/2 |
-| `fsdp`（PyTorch FSDP2 对照） | 1/2 | 1/2 | 1/2 |
 
 - [ZeRO-1 和 ZeRO-2](sharded_training/zero.py) 每卡只更新自己的参数分片，更新后用 AllGather 拼回完整权重。前者对整步梯度执行 AllReduce，后者每个小批次反向时用 ReduceScatter 归约梯度，只累积本地分片。
 - 手写 ZeRO-3 计算每个块前收集该块权重，反向时重算并归约梯度。它包含完整激活重计算的开销，初始建模仍需容纳完整参数。当前实现用于本项目的稠密 Transformer，各进程处理相同数量的有效 token。
-- 官方 FSDP2 模式可加 `--prefetch` 显式预取相邻块，或加 `--offload` 将分片卸载到 CPU。用 PyTorch 2.8+ 和 CUDA 运行。
 
 ```bash
 # 切换 --mode 对比不同阶段，各进程共享相同的初始权重和全局样本
 torchrun --standalone --nproc-per-node=2 -m sharded_training.train --mode zero3 --steps 2
-torchrun --standalone --nproc-per-node=2 -m sharded_training.train --mode fsdp --prefetch --steps 2
 
 # 两个 CPU 进程验证损失、梯度、参数和 AdamW 动量
 python -m unittest sharded_training.test_zero
@@ -108,7 +105,7 @@ python -m unittest sharded_training.test_zero
 | --- | --- | --- |
 | 基础训练 | 单卡训练、梯度累积、混合精度、激活重计算 | 单步耗时、显存峰值 |
 | 数据并行（DP） | 梯度同步、梯度分桶、通信与计算重叠 | 总吞吐量、多卡扩展效率 |
-| 显存优化 | ZeRO 分片、分布式优化器、参数预取、CPU 卸载 | 每卡显存峰值、通信等待时间 |
+| 显存优化 | ZeRO-1、ZeRO-2、ZeRO-3 | 每卡显存峰值、通信等待时间 |
 | 张量并行（TP） | 列并行、行并行、注意力头切分、序列并行（SP） | 最大模型宽度、激活显存 |
 | 流水线并行（PP） | 模型分层、GPipe、1F1B、交错调度 | 设备空闲时间、激活显存 |
 | 上下文并行（CP） | 序列切分、Ring Attention、负载均衡 | 最大序列长度、长序列吞吐量 |

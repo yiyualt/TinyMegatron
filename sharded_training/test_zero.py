@@ -107,20 +107,6 @@ def _check(rank, mode, precision):
                 )
 
 
-def _check_native(rank):
-    # PyTorch 的 FSDP2 CPU 支持取决于版本。用可用的 CPU 实现检查官方对照入口。
-    torch.manual_seed(1)
-    ref = Transformer(
-        vocab_size=16, max_seq_len=4, layers=2, width=16, heads=2, hidden=32
-    )
-    model, opt = prepare(deepcopy(ref), "fsdp", prefetch=True, lr=3e-4, eps=1e-5)
-    tokens = torch.randint(16, (8, 5))
-    train_step(ref, torch.optim.AdamW(ref.parameters(), lr=3e-4, eps=1e-5), tokens)
-    train_step(model, opt, shard_batch(tokens, rank, 2), micro_batch_size=2)
-    for param, expected in zip(model.parameters(), ref.parameters()):
-        torch.testing.assert_close(param.full_tensor(), expected, atol=1e-5, rtol=1e-4)
-
-
 def _worker(rank, url):
     torch.set_num_threads(1)
     dist.init_process_group(
@@ -130,8 +116,6 @@ def _worker(rank, url):
         for mode in ("zero1", "zero2", "zero3"):
             _check(rank, mode, "fp32")
             _check(rank, mode, "bf16")
-        if tuple(map(int, torch.__version__.split(".")[:2])) >= (2, 11):
-            _check_native(rank)
     finally:
         dist.destroy_process_group()
 
