@@ -126,6 +126,32 @@ python -m unittest tensor_parallel.test_tp
 
 用 `--layers`、`--width`、`--heads`、`--hidden` 和 `--seq-length` 调整模型。预热 `--warmup-steps` 步后统计 `--steps` 步，默认分别为 0 和 1。输出最后一步损失、计时区间总 token 数、每卡已分配显存峰值中的最大值（GB）和训练吞吐量。提供 `--peak-tflops`（单卡对应精度的稠密峰值算力）时，按 `6 × 完整模型参数量 × Tokens/s ÷ 全组峰值算力（FLOP/s）` 估算 MFU。
 
+## 流水线并行（PP）
+
+[模型切分](pipeline_parallel/model.py) 按层号把模型分成连续的段。默认 4.71B 模型共有 22 层。双卡各一段时，GPU0 持有 Embedding 和第 1–11 层，GPU1 持有第 12–22 层、最终 LayerNorm 和输出头。每个参数只在一张卡上更新。
+
+[训练步骤](pipeline_parallel/engine.py) 把同一个全局批次拆成微批。GPU0 将微批 A 的激活发给 GPU1 后，可以在 GPU1 计算 A 的同时计算微批 B。反向时 GPU1 发回对应的激活梯度，GPU0 继续反向传播。所有微批处理完后各卡分别更新一次 AdamW。每个 token 在全局只计一次。
+
+| [调度](pipeline_parallel/schedule.py) | 每卡执行顺序 | 重点观察 |
+| --- | --- | --- |
+| `gpipe` | 全部微批前向完成后再反向 | 同时保存多个微批的激活，作为基准 |
+| `1f1b`（默认） | 先做若干次前向，再交替做一次前向和一次反向 | 提前释放激活，比较峰值显存 |
+| `interleaved` | 每卡分配多个不连续的段，交错执行不同段的前向和反向 | 减少空闲时间的同时增加段间通信，比较吞吐量 |
+
+双卡交错调度默认每卡两段，22 层依次分成 6、6、5、5 层，由 GPU0、GPU1、GPU0、GPU1 执行。可以用 `--chunks` 调整每卡段数。总层数至少等于总段数。微批数可以不整除卡数，末尾的微批可以更小。
+
+```bash
+# 双进程 CPU 测试，对照单卡损失、梯度、参数和 AdamW 状态
+python -m unittest pipeline_parallel.test_pp
+
+# 双卡 4.71B，BF16，全局批量 8，微批量 2，序列长度 2048
+torchrun --standalone --nproc-per-node=2 -m pipeline_parallel.train --schedule gpipe
+torchrun --standalone --nproc-per-node=2 -m pipeline_parallel.train --schedule 1f1b
+torchrun --standalone --nproc-per-node=2 -m pipeline_parallel.train --schedule interleaved --chunks 2
+```
+
+[训练入口](pipeline_parallel/train.py) 默认运行一步。性能对比时可追加 `--warmup-steps 5 --steps 30`，再用 `--peak-tflops` 指定单卡稠密峰值算力以估算 MFU。训练吞吐量使用全局有效 token 总数和最慢进程耗时，每卡峰值显存取各卡 PyTorch 已分配峰值中的最大值（GiB）。支持 `--recompute full` 和 `--recompute selective`，默认关闭重计算。
+
 ## 实验计划
 
 | 大特性 | 按实现顺序学习的子特性 | 重点观察 |

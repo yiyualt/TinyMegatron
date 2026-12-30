@@ -88,9 +88,11 @@ class Transformer(nn.Module):
         x = self._forward_blocks(x)
         return self.lm_head(self.norm(x))
 
-    def _forward_blocks(self, x: Tensor) -> Tensor:
+    def _forward_blocks(self, x: Tensor, blocks=None) -> Tensor:
         mode = self.recompute if self.training and torch.is_grad_enabled() else "none"
-        for block in self.blocks:
+        if blocks is None:
+            blocks = self.blocks
+        for block in blocks:
             if mode == "full":
                 # 保存块输入，反向传播时按需重新计算块内的中间结果。
                 x = checkpoint(block, x, use_reentrant=False)
