@@ -177,6 +177,37 @@ torchrun --standalone --nproc-per-node=2 -m context_parallel.train --layout zigz
 
 [分块注意力](context_parallel/attention.py) 在支持的 CUDA BF16 环境下使用 PyTorch 内部 FlashAttention 算子取得归一化信息，已在 PyTorch 2.8.0 上验证。升级 PyTorch 后应重新运行双卡测试。CPU 和不满足快速路径条件的输入使用分块 FP32 计算。
 
+## 混合专家训练（MoE）与专家并行（EP）
+
+[专家模型](expert_parallel/model.py) 把每层的前馈网络换成多个专家。默认 22 层、模型宽度 4096，每层 4 个专家，每个专家的中间层宽度为 4096。总参数约 4.71B，每个 token 选择两个专家，按共享参数加选中专家的口径计算，每个 token 启用约 3.23B 参数。
+
+双卡时 GPU0 保存专家 0、1，GPU1 保存专家 2、3。两卡各读取一半样本，都保存完整的注意力、路由器、词嵌入和输出头。
+
+1. 路由器用 FP32 计算选择概率。如果 GPU0 上的一个 token 选择专家 1 和 3，它的隐藏向量会分别送到 GPU0 和 GPU1。
+2. [All-to-All](expert_parallel/dispatch.py) 先交换各专家的接收数量，再按实际行数分发向量。计算后沿相反方向传回结果，恢复原始顺序并按路由权重求和。没有容量截断，空专家也支持反向传播。
+3. [GroupedGEMM](expert_parallel/grouped.py) 使用 Triton 在同一次矩阵乘法内核调用中处理本卡上多个专家的不同输入行数。前向、输入梯度和权重梯度均有逐专家循环对照。
+4. 每步结束时，共享参数的梯度跨卡求和再除以卡数。专家通过反向 All-to-All 收到了来自所有卡的梯度，只需除以卡数。可选的 `--balance-rate 0.001` 会在下一步提高低负载专家的选择偏置，降低高负载专家的选择偏置。默认关闭。
+
+```bash
+# 路由、梯度、参数更新和空专家测试
+python -m unittest expert_parallel.test_ep
+
+# 同一个 MoE 模型，分别测试单卡、双卡逐专家计算、双卡分组计算
+torchrun --standalone --nproc-per-node=1 -m expert_parallel.train --backend loop
+torchrun --standalone --nproc-per-node=2 -m expert_parallel.train --backend loop
+torchrun --standalone --nproc-per-node=2 -m expert_parallel.train --backend grouped
+```
+
+[训练入口](expert_parallel/train.py) 默认使用 BF16、全局批量 8、微批量 2、序列长度 2048。专家数和全局批量都必须能被卡数整除。用 `--experts`、`--top-k` 和 `--hidden` 调整专家数、每个 token 选中的专家数和每个专家的中间层宽度。Top-1 保留所选概率，Top-K（K 大于 1）对所选概率重新归一化。支持选择性注意力重计算。
+
+`--backend grouped` 需要 CUDA、BF16 和 Triton。默认 `auto` 在这些条件满足时使用分组计算，其他情况使用 `loop`。性能对比可追加 `--warmup-steps 5 --steps 30`，并用 `--peak-tflops` 提供单卡稠密峰值。MFU 用每个 token 启用的参数量估算。比较 EP 收益时请固定 MoE 结构和 Top-K。
+
+| 指标 | 含义 |
+| --- | --- |
+| `assignments_per_layer` | 计时期间各层每个专家接收的分配次数，每层总数等于有效 token 数乘以 Top-K |
+| `max_to_mean_load` | 所有层中最繁忙专家的分配次数除以每层每专家的平均值，越接近 1 越均衡 |
+| `all_to_all_ms_per_step` | 每步计数交换、前向和反向 All-to-All 的 CUDA 事件耗时之和，取各卡平均每步耗时的最大值，不含共享参数梯度同步 |
+
 ## 实验计划
 
 | 大特性 | 按实现顺序学习的子特性 | 重点观察 |
