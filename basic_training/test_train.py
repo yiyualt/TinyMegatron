@@ -1,6 +1,7 @@
 """用 CPU 上的小张量检查单步训练的正确性。"""
 
 import unittest
+from copy import deepcopy
 
 import torch
 from torch import nn
@@ -59,6 +60,45 @@ class TrainStepTests(unittest.TestCase):
 
         self.assertFalse(torch.equal(before, self.model.lm_head.weight))
         self.assertLess(losses[-1], losses[0])
+
+    def test_accumulation_matches_full_batch(self):
+        tokens = torch.randint(0, 8, (8, 4))
+        # 较大的 eps 可减少 AdamW 对接近零的梯度舍入误差的放大。
+        settings = {"lr": 3e-4, "eps": 1e-6}
+        initial = deepcopy(self.model)
+        optimizer = torch.optim.AdamW(self.model.parameters(), **settings)
+        expected_loss, expected_count = train_step(self.model, optimizer, tokens)
+        tolerance = {"rtol": 1e-4, "atol": 1e-5}
+
+        for size, batches in [(2, [2, 2, 2, 2]), (3, [3, 3, 2]), (9, [8])]:
+            with self.subTest(micro_batch_size=size):
+                model = deepcopy(initial)
+                optimizer = torch.optim.AdamW(model.parameters(), **settings)
+                seen = []
+                model.register_forward_pre_hook(
+                    lambda module, inputs, seen=seen: seen.append(inputs[0].size(0))
+                )
+                loss, count = train_step(
+                    model, optimizer, tokens, micro_batch_size=size
+                )
+
+                self.assertEqual(seen, batches)
+                self.assertEqual(count, expected_count)
+                self.assertFalse(loss.requires_grad)
+                torch.testing.assert_close(loss, expected_loss, **tolerance)
+                for param, ref in zip(model.parameters(), self.model.parameters()):
+                    self.assertEqual(optimizer.state[param]["step"].item(), 1)
+                    torch.testing.assert_close(param.grad, ref.grad, **tolerance)
+                    torch.testing.assert_close(param, ref, **tolerance)
+
+    def test_invalid_micro_batch_size(self):
+        optimizer = torch.optim.AdamW(self.model.parameters())
+        for size in (0, -1):
+            with self.assertRaises(ValueError):
+                train_step(self.model, optimizer, self.tokens, micro_batch_size=size)
+        for size in (True, 1.5):
+            with self.assertRaises(TypeError):
+                train_step(self.model, optimizer, self.tokens, micro_batch_size=size)
 
     def test_invalid_batch(self):
         optimizer = torch.optim.AdamW(self.model.parameters())

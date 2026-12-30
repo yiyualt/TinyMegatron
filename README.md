@@ -6,13 +6,18 @@
 
 [train_step()](basic_training/train.py) 接收形状为 `[B, S + 1]` 的等长、无填充 token 序列（`torch.long`）。每条样本用前 S 个位置预测后 S 个位置。一次调用更新一次参数，返回更新前的平均交叉熵和 `B × S` 个预测位置的计数。
 
+可选参数 `micro_batch_size` 限制每次前向处理的样本数。默认整批训练。开启梯度累积后，每个小批次的交叉熵总和都除以整步的预测 token 数，再反向传播。所有小批次完成后只更新一次参数。即使最后一批样本较少，每个 token 的权重也相同。
+
 在仓库根目录使用 Python 3.9+ 和 PyTorch 2.0+。单卡入口需要 CUDA，正确性测试可在 CPU 上运行。
 
 ```bash
-# 使用合成数据做一次 FP32 更新
+# A 组：8 条样本整批计算，更新一次
 python -m basic_training.train
 
-# 检查标签偏移、因果注意力、梯度和参数更新
+# B 组：每次处理 2 条，累积 4 次梯度，更新一次
+python -m basic_training.train --micro-batch-size 2
+
+# 检查标签偏移、因果注意力、梯度累积和参数更新
 python -m unittest basic_training.test_train
 ```
 
