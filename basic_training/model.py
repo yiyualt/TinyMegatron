@@ -1,0 +1,68 @@
+"""单卡基准使用的自回归 Transformer，所有层均关闭 Dropout。"""
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, width: int, heads: int, hidden: int):
+        super().__init__()
+        self.heads = heads
+        self.head_dim = width // heads
+        self.attn_norm = nn.LayerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width)
+        self.proj = nn.Linear(width, width)
+        self.ffn_norm = nn.LayerNorm(width)
+        self.ffn = nn.Sequential(
+            nn.Linear(width, hidden), nn.GELU(), nn.Linear(hidden, width)
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        batch, length, width = x.shape
+        qkv = self.qkv(self.attn_norm(x))
+        # 每个头独立计算，Q、K、V 的形状均为 [batch, heads, length, head_dim]。
+        qkv = qkv.view(batch, length, 3, self.heads, self.head_dim)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        context = context.transpose(1, 2).reshape(batch, length, width)
+        x = x + self.proj(context)
+        return x + self.ffn(self.ffn_norm(x))
+
+
+class Transformer(nn.Module):
+    def __init__(
+        self,
+        *,
+        vocab_size: int = 32768,
+        max_seq_len: int = 2048,
+        layers: int = 8,
+        width: int = 512,
+        heads: int = 8,
+        hidden: int = 2048,
+    ):
+        super().__init__()
+        if min(vocab_size, max_seq_len, layers, width, heads, hidden) < 1:
+            raise ValueError("模型各维度必须为正数")
+        if width % heads:
+            raise ValueError("模型宽度必须能被注意力头数整除")
+
+        self.vocab_size = vocab_size
+        self.max_seq_len = max_seq_len
+        self.token_embedding = nn.Embedding(vocab_size, width)
+        self.position_embedding = nn.Embedding(max_seq_len, width)
+        self.blocks = nn.ModuleList(
+            TransformerBlock(width, heads, hidden) for _ in range(layers)
+        )
+        self.norm = nn.LayerNorm(width)
+        self.lm_head = nn.Linear(width, vocab_size, bias=False)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        length = inputs.size(1)
+        if length > self.max_seq_len:
+            raise ValueError(f"输入长度 {length} 超过模型上限 {self.max_seq_len}")
+        positions = torch.arange(length, device=inputs.device)
+        x = self.token_embedding(inputs) + self.position_embedding(positions)
+        for block in self.blocks:
+            x = block(x)
+        return self.lm_head(self.norm(x))

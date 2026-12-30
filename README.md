@@ -2,6 +2,22 @@
 
 从零实现一个分布式大模型训练框架。参考 [Megatron Core](https://github.com/NVIDIA/Megatron-LM) 和 [DeepSpeed ZeRO](https://deepspeed.readthedocs.io/en/latest/zero3.html)，从单卡 `train_step()` 开始，每次增加一个特性，通过对照实验验证训练结果和性能变化。
 
+## 单卡基础训练
+
+[train_step()](basic_training/train.py) 接收形状为 `[B, S + 1]` 的等长、无填充 token 序列（`torch.long`）。每条样本用前 S 个位置预测后 S 个位置。一次调用更新一次参数，返回更新前的平均交叉熵和 `B × S` 个预测位置的计数。
+
+在仓库根目录使用 Python 3.9+ 和 PyTorch 2.0+。单卡入口需要 CUDA，正确性测试可在 CPU 上运行。
+
+```bash
+# 使用合成数据做一次 FP32 更新
+python -m basic_training.train
+
+# 检查标签偏移、因果注意力、梯度和参数更新
+python -m unittest basic_training.test_train
+```
+
+默认的 [Transformer](basic_training/model.py) 有 8 层、8 个注意力头，模型宽度为 512，前馈层宽度为 2048，词表大小为 32768。入口使用 AdamW，一次处理 8 条样本，每条预测 2048 个 token。合成数据仅用于检查训练流程。
+
 ## 实验计划
 
 | 大特性 | 按实现顺序学习的子特性 | 重点观察 |
