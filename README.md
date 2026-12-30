@@ -75,6 +75,33 @@ torchrun --standalone --nproc-per-node=2 -m data_parallel.train --micro-batch-si
 
 运行 `python -m unittest data_parallel.test_ddp` 可在本机启动两个 CPU 进程，用 Gloo 对照单进程整批训练和官方 DDP，验证损失、梯度、参数更新及通信时机。
 
+## 分片数据并行
+
+[训练入口](sharded_training/train.py) 默认使用 541M 模型、BF16、序列长度 2048、全局批量 8、每卡每次前向 2 条样本。以下是双卡训练时每张卡常驻的模型状态比例，忽略补齐空间和临时张量。
+
+| `--mode` | 模型参数 | 参数梯度 | AdamW 一阶、二阶动量 |
+| --- | ---: | ---: | ---: |
+| `ddp`（TinyDDP） | 全部 | 全部 | 全部 |
+| `zero1` | 全部 | 全部 | 1/2 |
+| `zero2` | 全部 | 1/2 | 1/2 |
+| `zero3` | 1/2 | 1/2 | 1/2 |
+| `fsdp`（PyTorch FSDP2 对照） | 1/2 | 1/2 | 1/2 |
+
+- [ZeRO-1 和 ZeRO-2](sharded_training/zero.py) 每卡只更新自己的参数分片，更新后用 AllGather 拼回完整权重。前者对整步梯度执行 AllReduce，后者每个小批次反向时用 ReduceScatter 归约梯度，只累积本地分片。
+- 手写 ZeRO-3 计算每个块前收集该块权重，反向时重算并归约梯度。它包含完整激活重计算的开销，初始建模仍需容纳完整参数。当前实现用于本项目的稠密 Transformer，各进程处理相同数量的有效 token。
+- 官方 FSDP2 模式可加 `--prefetch` 显式预取相邻块，或加 `--offload` 将分片卸载到 CPU。用 PyTorch 2.8+ 和 CUDA 运行。
+
+```bash
+# 切换 --mode 对比不同阶段，各进程共享相同的初始权重和全局样本
+torchrun --standalone --nproc-per-node=2 -m sharded_training.train --mode zero3 --steps 2
+torchrun --standalone --nproc-per-node=2 -m sharded_training.train --mode fsdp --prefetch --steps 2
+
+# 两个 CPU 进程验证损失、梯度、参数和 AdamW 动量
+python -m unittest sharded_training.test_zero
+```
+
+每步输出全局平均损失、有效 token 数和各卡中最高的 PyTorch 已分配显存峰值（GiB）。首步会初始化优化器状态。显存峰值还包含激活值和通信缓冲区，无法直接按分片比例推算。
+
 ## 实验计划
 
 | 大特性 | 按实现顺序学习的子特性 | 重点观察 |
