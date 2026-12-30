@@ -1,4 +1,4 @@
-"""用 CPU 上的小张量检查单步训练的正确性。"""
+"""用小张量检查单步训练的正确性，在支持 BF16 的 GPU 上额外验证混合精度。"""
 
 import unittest
 from copy import deepcopy
@@ -90,6 +90,69 @@ class TrainStepTests(unittest.TestCase):
                     self.assertEqual(optimizer.state[param]["step"].item(), 1)
                     torch.testing.assert_close(param.grad, ref.grad, **tolerance)
                     torch.testing.assert_close(param, ref, **tolerance)
+
+    def test_bf16_on_cpu(self):
+        self._check_bf16("cpu")
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+        "需要支持 BF16 的 CUDA 设备",
+    )
+    def test_bf16_on_cuda(self):
+        self._check_bf16("cuda")
+
+    def _check_bf16(self, device):
+        # 同一初始模型、同一批输入，每组都分四次前向，只改变计算精度。
+        tokens = torch.randint(0, 8, (8, 4)).to(device)
+        reference = self.model.to(device)
+        mixed = deepcopy(reference)
+        fp_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
+        bf_optimizer = torch.optim.AdamW(mixed.parameters(), lr=0.01)
+        dtypes = []
+        hook = mixed.lm_head.register_forward_hook(
+            lambda module, inputs, output: dtypes.append(output.dtype)
+        )
+        fp_loss, fp_count = train_step(
+            reference, fp_optimizer, tokens, micro_batch_size=2
+        )
+        bf_loss, bf_count = train_step(
+            mixed, bf_optimizer, tokens, micro_batch_size=2, precision="bf16"
+        )
+        hook.remove()
+        self.assertEqual(dtypes, [torch.bfloat16] * 4)
+        self.assertEqual(fp_count, bf_count)
+        self.assertEqual(bf_loss.dtype, torch.float32)
+        self.assertFalse(bf_loss.requires_grad)
+        torch.testing.assert_close(bf_loss, fp_loss, rtol=0.01, atol=0)
+
+        for param in mixed.parameters():
+            self.assertEqual(param.dtype, torch.float32)
+            self.assertEqual(param.grad.dtype, torch.float32)
+            state = bf_optimizer.state[param]
+            self.assertEqual(state["step"].item(), 1)
+            self.assertEqual(state["exp_avg"].dtype, torch.float32)
+            self.assertEqual(state["exp_avg_sq"].dtype, torch.float32)
+
+        def gradients(model):
+            return torch.cat([p.grad.flatten() for p in model.parameters()])
+
+        similarity = torch.cosine_similarity(
+            gradients(reference), gradients(mixed), dim=0
+        )
+        self.assertGreaterEqual(similarity.item(), 0.99)
+
+        for _ in range(4):
+            fp_next, _ = train_step(reference, fp_optimizer, tokens, micro_batch_size=2)
+            bf_next, _ = train_step(
+                mixed, bf_optimizer, tokens, micro_batch_size=2, precision="bf16"
+            )
+        self.assertLess(fp_next.item(), fp_loss.item())
+        self.assertLess(bf_next.item(), bf_loss.item())
+
+    def test_invalid_precision(self):
+        optimizer = torch.optim.AdamW(self.model.parameters())
+        with self.assertRaisesRegex(ValueError, "precision"):
+            train_step(self.model, optimizer, self.tokens, precision="fp16")
 
     def test_invalid_micro_batch_size(self):
         optimizer = torch.optim.AdamW(self.model.parameters())

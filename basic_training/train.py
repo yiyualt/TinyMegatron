@@ -1,4 +1,4 @@
-"""用一批等长、无填充的 token 做一次单卡 FP32 训练更新。"""
+"""用一批等长、无填充的 token 做一次单卡 FP32 或 BF16 混合精度训练更新。"""
 
 from __future__ import annotations
 
@@ -17,12 +17,16 @@ def train_step(
     tokens: Tensor,
     *,
     micro_batch_size: int | None = None,
+    precision: str = "fp32",
 ) -> tuple[Tensor, int]:
     """每次调用更新一次参数，返回整批平均损失和预测 token 数。
 
     tokens 的形状为 [batch, sequence + 1]。micro_batch_size 限制每次
     前向的样本数，默认整批计算，最后一个小批次可以更短。
+    模型参数保持 FP32。precision="bf16" 只在前向时启用 BF16 自动混合精度。
     """
+    if precision not in ("fp32", "bf16"):
+        raise ValueError("precision 必须是 fp32 或 bf16")
     if tokens.ndim != 2 or tokens.size(0) == 0 or tokens.size(1) < 2:
         raise ValueError("至少需要一条样本，每条样本至少有两个 token")
     if tokens.dtype != torch.long:
@@ -43,10 +47,17 @@ def train_step(
     for batch in tokens.split(micro_batch_size):
         # 例如 [12, 35, 8, 91] 用 [12, 35, 8] 预测 [35, 8, 91]。
         inputs, labels = batch[:, :-1], batch[:, 1:]
-        logits = model(inputs)
+        with torch.autocast(
+            device_type=tokens.device.type,
+            dtype=torch.bfloat16,
+            enabled=precision == "bf16",
+        ):
+            logits = model(inputs)
+
+        # 交叉熵和梯度累积保留 FP32，反向传播在 autocast 外执行。
         # 按整步的预测位置数归一化，尾批中的每个 token 也有相同权重。
         loss_sum = F.cross_entropy(
-            logits.flatten(0, 1), labels.reshape(-1), reduction="sum"
+            logits.flatten(0, 1).float(), labels.reshape(-1), reduction="sum"
         )
         (loss_sum / token_count).backward()
         total_loss.add_(loss_sum.detach())
@@ -59,6 +70,12 @@ def train_step(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--precision",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="默认 fp32，选择 bf16 启用自动混合精度",
+    )
+    parser.add_argument(
         "--micro-batch-size", type=int, help="每次前向的最大样本数，默认整批"
     )
     args = parser.parse_args()
@@ -66,18 +83,24 @@ def main():
         parser.error("--micro-batch-size 必须大于零")
     if not torch.cuda.is_available():
         raise SystemExit("单卡训练入口需要 CUDA 版 PyTorch 和一张可用 GPU。")
+    if args.precision == "bf16" and not torch.cuda.is_bf16_supported():
+        parser.error("当前 CUDA 设备不支持 BF16，请使用 --precision fp32")
 
     torch.manual_seed(42)
     torch.set_float32_matmul_precision("highest")
     model = Transformer().to(device="cuda", dtype=torch.float32)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 
-    # 固定整步输入，仅改变每次前向的样本数。
+    # 各组使用相同的初始权重和整步输入。
     tokens = torch.randint(model.vocab_size, (8, model.max_seq_len + 1), device="cuda")
     loss, token_count = train_step(
-        model, optimizer, tokens, micro_batch_size=args.micro_batch_size
+        model,
+        optimizer,
+        tokens,
+        micro_batch_size=args.micro_batch_size,
+        precision=args.precision,
     )
-    print(f"loss={loss.item():.6f} tokens={token_count}")
+    print(f"precision={args.precision} loss={loss.item():.6f} tokens={token_count}")
 
 
 if __name__ == "__main__":

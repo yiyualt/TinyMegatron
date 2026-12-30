@@ -8,7 +8,9 @@
 
 可选参数 `micro_batch_size` 限制每次前向处理的样本数。默认整批训练。开启梯度累积后，每个小批次的交叉熵总和都除以整步的预测 token 数，再反向传播。所有小批次完成后只更新一次参数。即使最后一批样本较少，每个 token 的权重也相同。
 
-在仓库根目录使用 Python 3.9+ 和 PyTorch 2.0+。单卡入口需要 CUDA，正确性测试可在 CPU 上运行。
+默认使用 `precision="fp32"`。设置 `precision="bf16"` 后，PyTorch 在前向传播中为线性层等适用运算选择 BF16。模型参数、参数梯度、AdamW 状态和交叉熵仍使用 FP32。调用前保持模型为 FP32，无需手动转换权重。
+
+在仓库根目录使用 Python 3.9+ 和 PyTorch 2.0+。单卡入口需要 CUDA，C 组还需要设备支持 BF16。
 
 ```bash
 # A 组：8 条样本整批计算，更新一次
@@ -17,11 +19,16 @@ python -m basic_training.train
 # B 组：每次处理 2 条，累积 4 次梯度，更新一次
 python -m basic_training.train --micro-batch-size 2
 
-# 检查标签偏移、因果注意力、梯度累积和参数更新
+# C 组：保持 B 组的批量和累积次数，开启 BF16 混合精度
+python -m basic_training.train --micro-batch-size 2 --precision bf16
+
+# 在 CPU 上验证正确性，有支持 BF16 的 CUDA 设备时额外运行 GPU 用例
 python -m unittest basic_training.test_train
 ```
 
 默认的 [Transformer](basic_training/model.py) 有 8 层、8 个注意力头，模型宽度为 512，前馈层宽度为 2048，词表大小为 32768。入口使用 AdamW，一次处理 8 条样本，每条预测 2048 个 token。合成数据仅用于检查训练流程。
+
+[混合精度测试](basic_training/test_train.py) 使用相同初始权重和输入，对比 B、C 两组的首步损失和梯度。验收要求为损失相对误差不超过 1%，全模型梯度余弦相似度不低于 0.99，两组在固定批次上重复更新后的损失均低于首步。
 
 ## 实验计划
 
