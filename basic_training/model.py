@@ -19,6 +19,9 @@ class TransformerBlock(nn.Module):
             nn.Linear(width, hidden), nn.GELU(), nn.Linear(hidden, width)
         )
 
+    def _attention(self, q, k, v):
+        return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
     def forward(self, x: Tensor, *, recompute_attention: bool = False) -> Tensor:
         qkv = self.qkv(self.attn_norm(x))
         # 序列并行时，QKV 投影前已收集完整序列。heads 为本进程的头数。
@@ -28,16 +31,9 @@ class TransformerBlock(nn.Module):
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
         if recompute_attention:
             # 保存 Q、K、V，反向时只重算注意力核心，跳过两侧的线性投影。
-            context = checkpoint(
-                F.scaled_dot_product_attention,
-                q,
-                k,
-                v,
-                is_causal=True,
-                use_reentrant=False,
-            )
+            context = checkpoint(self._attention, q, k, v, use_reentrant=False)
         else:
-            context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            context = self._attention(q, k, v)
         context = context.transpose(1, 2).reshape(
             batch, length, self.heads * self.head_dim
         )
@@ -79,11 +75,14 @@ class Transformer(nn.Module):
     def _make_block(self, width, heads, hidden):
         return TransformerBlock(width, heads, hidden)
 
-    def forward(self, inputs: Tensor) -> Tensor:
+    def _positions(self, inputs: Tensor) -> Tensor:
         length = inputs.size(1)
         if length > self.max_seq_len:
             raise ValueError(f"输入长度 {length} 超过模型上限 {self.max_seq_len}")
-        positions = torch.arange(length, device=inputs.device)
+        return torch.arange(length, device=inputs.device)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        positions = self._positions(inputs)
         x = self.token_embedding(inputs) + self.position_embedding(positions)
         x = self._forward_blocks(x)
         return self.lm_head(self.norm(x))

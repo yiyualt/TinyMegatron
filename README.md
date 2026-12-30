@@ -152,6 +152,31 @@ torchrun --standalone --nproc-per-node=2 -m pipeline_parallel.train --schedule i
 
 [训练入口](pipeline_parallel/train.py) 默认运行一步。性能对比时可追加 `--warmup-steps 5 --steps 30`，再用 `--peak-tflops` 指定单卡稠密峰值算力以估算 MFU。训练吞吐量使用全局有效 token 总数和最慢进程耗时，每卡峰值显存取各卡 PyTorch 已分配峰值中的最大值（GiB）。支持 `--recompute full` 和 `--recompute selective`，默认关闭重计算。
 
+## 上下文并行（CP）
+
+[序列切分](context_parallel/partition.py) 把同一条样本的预测位置分给多张卡。每卡保留完整模型、梯度和 AdamW 状态，减少的是每卡要保存的序列激活。位置编码和下一 token 标签都沿用原序列的位置。
+
+以两张卡、8 个预测位置为例，位置从 0 开始。第 i 个位置能看到 0 到 i 的全部键。
+
+| 切分方式 | GPU0 负责的位置 | GPU1 负责的位置 | 两卡各自可见的查询、键对数 |
+| --- | --- | --- | --- |
+| `contiguous` 连续切分 | 0、1、2、3 | 4、5、6、7 | 10、26 |
+| `zigzag` 首尾配对（默认） | 0、1、6、7 | 2、3、4、5 | 18、18 |
+
+[Ring Attention](context_parallel/ring.py) 让 Q 留在本卡，K、V 逐次传给下一张卡。每卡跳过未来段，对本段使用因果掩码，再按各段 softmax 的分母合并结果。反向传播时，K、V 的梯度沿环累加并返回原卡。最后由 TinyDDP 平均各卡的模型参数梯度。所有卡处理的有效 token 数必须相同。
+
+[训练入口](context_parallel/train.py) 默认 4.71B、BF16、序列长度 2048、全局批量 8、微批量 2。连续切分要求序列长度能被卡数整除，首尾配对要求能被两倍卡数整除。各卡都参与同一批样本的计算，吞吐量按全局有效 token 数统计。
+
+```bash
+python -m unittest context_parallel.test_cp
+torchrun --standalone --nproc-per-node=2 -m context_parallel.train --layout contiguous
+torchrun --standalone --nproc-per-node=2 -m context_parallel.train --layout zigzag
+```
+
+用 `--seq-length` 调整上下文长度。性能对比时固定模型和批量，可追加 `--warmup-steps 5 --steps 30` 和 `--peak-tflops` 对应的单卡峰值算力。记录可训练的最大序列长度、单卡峰值显存（GiB）、Tokens/s 和按 6N 估算的 MFU。6N 未单独计入随序列长度增长的注意力计算。
+
+[分块注意力](context_parallel/attention.py) 在支持的 CUDA BF16 环境下使用 PyTorch 内部 FlashAttention 算子取得归一化信息，已在 PyTorch 2.8.0 上验证。升级 PyTorch 后应重新运行双卡测试。CPU 和不满足快速路径条件的输入使用分块 FP32 计算。
+
 ## 实验计划
 
 | 大特性 | 按实现顺序学习的子特性 | 重点观察 |
