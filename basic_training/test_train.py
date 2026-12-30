@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .model import Transformer
 from .train import train_step
@@ -151,12 +152,13 @@ class TrainStepTests(unittest.TestCase):
         self.assertLess(fp_next.item(), fp_loss.item())
         self.assertLess(bf_next.item(), bf_loss.item())
 
-    def test_full_recomputation(self):
-        for precision in ("fp32", "bf16"):
-            with self.subTest(precision=precision):
-                self._check_recomputation(precision)
+    def test_recomputation(self):
+        for mode in ("full", "selective"):
+            for precision in ("fp32", "bf16"):
+                with self.subTest(mode=mode, precision=precision):
+                    self._check_recomputation(mode, precision)
 
-    def _check_recomputation(self, precision):
+    def _check_recomputation(self, mode, precision):
         config = {
             "vocab_size": 8,
             "max_seq_len": 3,
@@ -166,7 +168,7 @@ class TrainStepTests(unittest.TestCase):
             "hidden": 32,
         }
         reference = Transformer(**config)
-        model = Transformer(**config, recompute="full")
+        model = Transformer(**config, recompute=mode)
         model.load_state_dict(reference.state_dict())
 
         # 反向重算可能提前结束，用前置钩子记录每个块开始执行的次数。
@@ -177,6 +179,9 @@ class TrainStepTests(unittest.TestCase):
 
         for block in model.blocks:
             block.register_forward_pre_hook(record_call)
+            block.qkv.register_forward_pre_hook(record_call)
+            block.proj.register_forward_pre_hook(record_call)
+            block.ffn.register_forward_pre_hook(record_call)
 
         def update(net):
             optimizer = torch.optim.AdamW(net.parameters(), lr=3e-4)
@@ -185,26 +190,36 @@ class TrainStepTests(unittest.TestCase):
             )
 
         expected_loss, expected_count = update(reference)
-        loss, count = update(model)
+        with patch.object(
+            F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention
+        ) as attention:
+            loss, count = update(model)
+        # 两种模式都需要在每层、每个小批次各执行一次注意力前向和重算。
+        micro_batches = self.tokens.size(0)
+        self.assertEqual(attention.call_count, 2 * micro_batches * len(model.blocks))
         self.assertEqual(count, expected_count)
         torch.testing.assert_close(loss, expected_loss)
         for block in model.blocks:
-            # 两个小批次，每个小批次执行一次前向和一次反向重算。
-            self.assertEqual(calls[block], 4)
+            if mode == "full":
+                self.assertEqual(calls[block], 2 * micro_batches)
+            else:
+                for module in (block, block.qkv, block.proj, block.ffn):
+                    self.assertEqual(calls[module], micro_batches)
         for param, ref in zip(model.parameters(), reference.parameters()):
             self.assertIsNotNone(param.grad)
             torch.testing.assert_close(param.grad, ref.grad)
             torch.testing.assert_close(param, ref)
 
     def test_recomputation_skipped_without_training_gradients(self):
-        self.model.recompute = "full"
-        with patch("basic_training.model.checkpoint") as checkpoint:
-            self.model.eval()
-            self.model(self.tokens[:, :-1])
-            self.model.train()
-            with torch.no_grad():
+        for mode in ("full", "selective"):
+            self.model.recompute = mode
+            with patch("basic_training.model.checkpoint") as checkpoint:
+                self.model.eval()
                 self.model(self.tokens[:, :-1])
-            checkpoint.assert_not_called()
+                self.model.train()
+                with torch.no_grad():
+                    self.model(self.tokens[:, :-1])
+                checkpoint.assert_not_called()
 
     def test_invalid_recompute(self):
         with self.assertRaisesRegex(ValueError, "recompute"):

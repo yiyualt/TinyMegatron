@@ -19,13 +19,24 @@ class TransformerBlock(nn.Module):
             nn.Linear(width, hidden), nn.GELU(), nn.Linear(hidden, width)
         )
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, recompute_attention: bool = False) -> Tensor:
         batch, length, width = x.shape
         qkv = self.qkv(self.attn_norm(x))
         # 每个头独立计算，Q、K、V 的形状均为 [batch, heads, length, head_dim]。
         qkv = qkv.view(batch, length, 3, self.heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if recompute_attention:
+            # 保存 Q、K、V，反向时只重算注意力核心，跳过两侧的线性投影。
+            context = checkpoint(
+                F.scaled_dot_product_attention,
+                q,
+                k,
+                v,
+                is_causal=True,
+                use_reentrant=False,
+            )
+        else:
+            context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         context = context.transpose(1, 2).reshape(batch, length, width)
         x = x + self.proj(context)
         return x + self.ffn(self.ffn_norm(x))
@@ -48,8 +59,8 @@ class Transformer(nn.Module):
             raise ValueError("模型各维度必须为正数")
         if width % heads:
             raise ValueError("模型宽度必须能被注意力头数整除")
-        if recompute not in ("none", "full"):
-            raise ValueError("recompute 必须是 none 或 full")
+        if recompute not in ("none", "full", "selective"):
+            raise ValueError("recompute 必须是 none、full 或 selective")
 
         self.recompute = recompute
         self.vocab_size = vocab_size
@@ -68,13 +79,11 @@ class Transformer(nn.Module):
             raise ValueError(f"输入长度 {length} 超过模型上限 {self.max_seq_len}")
         positions = torch.arange(length, device=inputs.device)
         x = self.token_embedding(inputs) + self.position_embedding(positions)
-        recompute = (
-            self.recompute == "full" and self.training and torch.is_grad_enabled()
-        )
+        mode = self.recompute if self.training and torch.is_grad_enabled() else "none"
         for block in self.blocks:
-            if recompute:
+            if mode == "full":
                 # 保存块输入，反向传播时按需重新计算块内的中间结果。
                 x = checkpoint(block, x, use_reentrant=False)
             else:
-                x = block(x)
+                x = block(x, recompute_attention=mode == "selective")
         return self.lm_head(self.norm(x))

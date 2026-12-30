@@ -10,9 +10,17 @@
 
 默认使用 `precision="fp32"`。设置 `precision="bf16"` 后，PyTorch 在前向传播中为线性层等适用运算选择 BF16。模型参数、参数梯度、AdamW 状态和交叉熵仍使用 FP32。调用前保持模型为 FP32，无需手动转换权重。
 
-激活重计算默认关闭。使用 `Transformer(recompute="full")` 时，PyTorch 保存每个 Transformer 块的输入，在反向传播时重新计算所需的块内中间结果。这样能减少为反向传播保存的激活值，但会增加计算量。该选项只在训练且启用梯度时生效，可与梯度累积和 BF16 一起使用。
+通过 `Transformer(recompute="selective")` 选择激活重计算范围。重计算只在训练且启用梯度时生效，可与梯度累积和 BF16 一起使用。
 
-在仓库根目录使用 Python 3.9+ 和 PyTorch 2.0+。单卡入口需要 CUDA，C、D 组还需要设备支持 BF16。
+| 模式 | 前向时保留的内容 | 反向时额外执行的计算 |
+| --- | --- | --- |
+| `none`（默认） | 各算子求梯度所需的中间结果 | 无额外的分块重算 |
+| `full` | 每个 Transformer 块的输入 | 按需重算整个块内的操作 |
+| `selective` | 注意力的 Q、K、V 和其余算子求梯度所需的中间结果 | 仅重算因果注意力核心（SDPA），跳过 QKV 投影、输出投影和前馈网络 |
+
+选择性重算比完整重算少执行一些操作。实际节省的显存取决于注意力实现，使用高效融合算子时收益可能很小。
+
+在仓库根目录使用 Python 3.9+ 和 PyTorch 2.0+。单卡入口需要 CUDA，C、D、E 组还需要设备支持 BF16。
 
 ```bash
 # A 组：8 条样本整批计算，更新一次
@@ -27,6 +35,9 @@ python -m basic_training.train --micro-batch-size 2 --precision bf16
 # D 组：保持 C 组配置，对每个 Transformer 块启用完整激活重计算
 python -m basic_training.train --micro-batch-size 2 --precision bf16 --recompute full
 
+# E 组：保持 C 组配置，只重算注意力核心
+python -m basic_training.train --micro-batch-size 2 --precision bf16 --recompute selective
+
 # 在 CPU 上验证正确性，有支持 BF16 的 CUDA 设备时额外运行 GPU 用例
 python -m unittest basic_training.test_train
 ```
@@ -35,7 +46,7 @@ python -m unittest basic_training.test_train
 
 [混合精度测试](basic_training/test_train.py) 使用相同初始权重和输入，对比 B、C 两组的首步损失和梯度。验收要求为损失相对误差不超过 1%，全模型梯度余弦相似度不低于 0.99，两组在固定批次上重复更新后的损失均低于首步。
 
-重计算测试在 FP32 和 BF16 下分别对比开关前后的损失、梯度和更新后的参数，并统计各块被调用的次数，确认反向传播时确实发生了重算。
+重计算测试在 FP32 和 BF16 下分别对比三种模式的损失、梯度和更新后的参数，并统计注意力、投影层和前馈网络的调用次数，检查重算范围。
 
 ## 实验计划
 

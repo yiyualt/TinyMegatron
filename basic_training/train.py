@@ -80,9 +80,9 @@ def main():
     )
     parser.add_argument(
         "--recompute",
-        choices=("none", "full"),
+        choices=("none", "full", "selective"),
         default="none",
-        help="默认关闭，full 对每个 Transformer 块启用激活重计算",
+        help="默认关闭，full 重算整个 Transformer 块，selective 只重算注意力核心",
     )
     args = parser.parse_args()
     if args.micro_batch_size is not None and args.micro_batch_size <= 0:
